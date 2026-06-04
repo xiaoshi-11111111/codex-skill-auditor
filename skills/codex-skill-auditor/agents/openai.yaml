@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex Skill Auditor"
+  short_description: "Audit Codex skill folders for structure, metadata, and clarity."
+  default_prompt: "Audit this Codex skill folder and suggest concise improvements."

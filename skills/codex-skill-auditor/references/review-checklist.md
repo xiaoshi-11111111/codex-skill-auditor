@@ -1,0 +1,30 @@
+# Codex Skill Review Checklist
+
+Use this checklist after running `scripts/audit_skill.py`.
+
+## Triggering
+
+- The `description` explains both capability and trigger conditions.
+- Trigger terms include relevant file types, domains, tools, or user intents.
+- The skill name is short, specific, and lower hyphen-case.
+
+## Loading
+
+- `SKILL.md` is concise enough to load quickly.
+- Long reference material is moved into `references/`.
+- Every referenced resource path exists.
+- No placeholder sections remain.
+
+## Execution
+
+- Scripts expose clear CLI arguments.
+- Scripts avoid hidden external dependencies when possible.
+- Commands in `SKILL.md` can be run from the expected working directory.
+- Validation steps are explicit.
+
+## Publication
+
+- The skill folder contains only files useful to Codex.
+- Repository-level docs live outside the skill folder.
+- License and README live at repository root when publishing on GitHub.
+- Tests or examples demonstrate at least one realistic use case.
