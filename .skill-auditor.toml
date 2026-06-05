@@ -1,0 +1,9 @@
+[audit]
+strict = false
+ignore = []
+exclude = [
+  "**/.venv/**",
+  "**/node_modules/**",
+  "**/dist/**",
+  "**/build/**"
+]

@@ -18,8 +18,14 @@ Use this skill to review a Codex skill folder before publishing, sharing, or ins
 python scripts/audit_skill.py path/to/skill --format markdown
 ```
 
-3. Read the auditor output first, then inspect the relevant files manually.
-4. Apply focused edits and rerun the auditor until only acceptable polish items remain.
+3. If PyYAML is missing, install it in the active Python environment:
+
+```bash
+python -m pip install PyYAML
+```
+
+4. Read the auditor output first, then inspect the relevant files manually.
+5. Apply focused edits and rerun the auditor until only acceptable polish items remain.
 
 ## Review Workflow
 
@@ -66,6 +72,8 @@ When reporting issues, lead with actionable findings:
 - `Polish`: small clarity, naming, or maintainability improvements.
 
 Use file paths and line numbers when available. Keep the summary short and include the validation command that was run.
+
+Use `--strict` for release or CI checks. Use `--ignore RULE_ID` or `.skill-auditor.toml` only when a finding is intentionally accepted and the reason is clear.
 
 ## References
 

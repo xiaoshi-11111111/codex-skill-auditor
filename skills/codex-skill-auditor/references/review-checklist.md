@@ -21,6 +21,7 @@ Use this checklist after running `scripts/audit_skill.py`.
 - Scripts avoid hidden external dependencies when possible.
 - Commands in `SKILL.md` can be run from the expected working directory.
 - Validation steps are explicit.
+- CI uses strict mode for release checks.
 
 ## Publication
 
@@ -28,3 +29,4 @@ Use this checklist after running `scripts/audit_skill.py`.
 - Repository-level docs live outside the skill folder.
 - License and README live at repository root when publishing on GitHub.
 - Tests or examples demonstrate at least one realistic use case.
+- `.skill-auditor.toml` ignores are narrow and documented by rule id.
