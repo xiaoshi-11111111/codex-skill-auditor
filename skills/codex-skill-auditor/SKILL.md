@@ -7,7 +7,7 @@ description: Audit and improve Codex skill folders. Use when reviewing, publishi
 
 ## Overview
 
-Use this skill to review a Codex skill folder before publishing, sharing, or installing it. Focus on whether the skill is easy for another Codex instance to trigger, load, execute, and maintain.
+Use this skill to review a Codex or Claude-style skill folder before publishing, sharing, or installing it. Focus on whether the skill is easy for another AI coding agent to trigger, load, execute, and maintain.
 
 ## Quick Start
 
@@ -26,6 +26,12 @@ python -m pip install PyYAML
 
 4. Read the auditor output first, then inspect the relevant files manually.
 5. Apply focused edits and rerun the auditor until only acceptable polish items remain.
+
+For installed usage, prefer:
+
+```bash
+csa path/to/skill --strict
+```
 
 ## Review Workflow
 
@@ -46,7 +52,7 @@ Prefer:
 
 - Short workflow steps.
 - Concrete command examples.
-- Conditional references such as "read `references/schema.md` only when database fields are needed."
+- Conditional references such as "read `references/review-checklist.md` only when manual review details are needed."
 
 Avoid:
 
@@ -73,7 +79,7 @@ When reporting issues, lead with actionable findings:
 
 Use file paths and line numbers when available. Keep the summary short and include the validation command that was run.
 
-Use `--strict` for release or CI checks. Use `--ignore RULE_ID` or `.skill-auditor.toml` only when a finding is intentionally accepted and the reason is clear.
+Use `--strict` for release or CI checks. Use `--ignore RULE_ID` or `.skill-auditor.toml` only when a finding is intentionally accepted and the reason is clear. Use `--explain RULE_ID` when a rule needs examples. Use `--collection` when reviewing a directory of skills for trigger-description conflicts.
 
 ## References
 

@@ -1,6 +1,9 @@
 [audit]
 strict = false
 ignore = []
+body_polish_lines = 200
+body_needs_work_lines = 500
+description_conflict_threshold = 0.6
 exclude = [
   "**/.venv/**",
   "**/node_modules/**",

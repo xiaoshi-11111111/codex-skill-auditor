@@ -137,6 +137,113 @@ class AuditSkillTests(unittest.TestCase):
         self.assertEqual(0, result.returncode)
         self.assertIn("repo-docs-outside-skill", result.stdout)
 
+    def test_body_size_thresholds_are_configurable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            body = "# Demo\n" + "\n".join(f"Line {i}" for i in range(5))
+            skill = write_skill(Path(temp_dir) / "demo-skill", body=body)
+            config = Path(temp_dir) / ".skill-auditor.toml"
+            config.write_text("[audit]\nbody_polish_lines = 2\nbody_needs_work_lines = 10\n", encoding="utf-8")
+            findings = audit_skill.audit_skill(skill, config_path=config)
+        self.assertTrue(any(item.rule_id == "skill-md-body-size-polish" for item in findings))
+
+    def test_empty_resource_folder_is_polish(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            skill = write_skill(Path(temp_dir) / "demo-skill")
+            (skill / "assets").mkdir()
+            findings = audit_skill.audit_skill(skill)
+        self.assertTrue(any(item.rule_id == "resource-folder-empty" and item.severity == "polish" for item in findings))
+
+    def test_python_syntax_error_is_critical(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            skill = write_skill(Path(temp_dir) / "demo-skill")
+            scripts = skill / "scripts"
+            scripts.mkdir()
+            (scripts / "bad.py").write_text("def nope(:\n", encoding="utf-8")
+            findings = audit_skill.audit_skill(skill)
+        self.assertTrue(any(item.rule_id == "script-python-syntax" and item.severity == "critical" for item in findings))
+
+    def test_json_output_contains_rule_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            skill = write_skill(Path(temp_dir) / "demo-skill")
+            (skill / "README.md").write_text("# Wrong place\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), str(skill), "--format", "json"],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        self.assertEqual(0, result.returncode)
+        self.assertIn('"rule_id": "repo-docs-outside-skill"', result.stdout)
+
+    def test_sarif_output_contains_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            skill = write_skill(Path(temp_dir) / "demo-skill")
+            (skill / "README.md").write_text("# Wrong place\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), str(skill), "--format", "sarif"],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        self.assertEqual(0, result.returncode)
+        self.assertIn('"version": "2.1.0"', result.stdout)
+        self.assertIn('"ruleId": "repo-docs-outside-skill"', result.stdout)
+
+    def test_config_search_walks_up_to_repo_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / ".git").mkdir()
+            (root / ".skill-auditor.toml").write_text('[audit]\nignore = ["repo-docs-outside-skill"]\n', encoding="utf-8")
+            skill = write_skill(root / "team" / "nested" / "skills" / "demo-skill")
+            (skill / "README.md").write_text("# Wrong place\n", encoding="utf-8")
+            findings = audit_skill.audit_skill(skill)
+        self.assertFalse([item for item in findings if item.rule_id == "repo-docs-outside-skill"])
+
+    def test_chinese_placeholder_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            skill = write_skill(Path(temp_dir) / "demo-skill", body="# Demo\n\n请替换这里。\n")
+            findings = audit_skill.audit_skill(skill)
+        self.assertTrue(any(item.rule_id == "skill-md-placeholders" for item in findings))
+
+    def test_broken_internal_link_is_needs_work(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            skill = write_skill(Path(temp_dir) / "demo-skill", body="# Demo\n\nUse `references/missing.md`.\n")
+            findings = audit_skill.audit_skill(skill)
+        self.assertTrue(any(item.rule_id == "broken-internal-link" and item.severity == "needs-work" for item in findings))
+
+    def test_collection_detects_description_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            write_skill(root / "one-skill")
+            write_skill(root / "two-skill")
+            findings, _ = audit_skill.audit_collection(root)
+        self.assertTrue(any(item.rule_id == "description-conflict" for item in findings))
+
+    def test_explain_rule(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--explain", "frontmatter-description-trigger"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(0, result.returncode)
+        self.assertIn("Bad:", result.stdout)
+        self.assertIn("Good:", result.stdout)
+
+    def test_version_flag(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--version"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(0, result.returncode)
+        self.assertIn("skill-auditor", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

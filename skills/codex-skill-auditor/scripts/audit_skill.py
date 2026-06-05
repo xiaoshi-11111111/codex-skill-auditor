@@ -8,6 +8,8 @@ import ast
 import fnmatch
 import json
 import re
+import itertools
+import sys
 import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -18,15 +20,20 @@ try:
 except ImportError:  # pragma: no cover - exercised only in dependency-free environments
     yaml = None
 
+__version__ = "0.2.0"
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 PLACEHOLDER_TERMS = (
-    "TO" + "DO",
-    "FIX" + "ME",
-    r"\[" + "TO" + "DO",
-    r"\[" + "replace",
-    "replace" + " this",
-    "sample" + " text" + " here",
+    "TODO",  # skill-auditor: ignore-line
+    "FIXME",  # skill-auditor: ignore-line
+    r"\[TODO",  # skill-auditor: ignore-line
+    r"\[" + "replace",  # skill-auditor: ignore-line
+    "replace" + " this",  # skill-auditor: ignore-line
+    "sample" + " text" + " here",  # skill-auditor: ignore-line
+    "待办",  # skill-auditor: ignore-line
+    "请替换",  # skill-auditor: ignore-line
+    "示例文本",  # skill-auditor: ignore-line
+    "样例内容",  # skill-auditor: ignore-line
 )
 PLACEHOLDER_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:" + "|".join(PLACEHOLDER_TERMS) + r")(?![A-Za-z0-9_-])",
@@ -35,6 +42,12 @@ PLACEHOLDER_RE = re.compile(
 FRONTMATTER_KEYS = {"name", "description"}
 INTERFACE_KEYS = {"display_name", "short_description", "default_prompt"}
 DEFAULT_EXCLUDES = ("**/.git/**", "**/__pycache__/**", "**/.pytest_cache/**", "**/.ruff_cache/**")
+DEFAULT_BODY_POLISH_LINES = 200
+DEFAULT_BODY_NEEDS_WORK_LINES = 500
+DEFAULT_DESCRIPTION_CONFLICT_THRESHOLD = 0.6
+INTERNAL_LINK_RE = re.compile(r"\[[^\]]+\]\((?!https?://|mailto:|#)([^)]+)\)")
+RESOURCE_REF_RE = re.compile(r"`((?:scripts|references|assets|agents)/[^`]+)`")
+FATAL_RULE_IDS = {"skill-path-exists", "skill-path-directory", "skill-md-required"}
 
 
 @dataclass(frozen=True)
@@ -55,6 +68,9 @@ class AuditConfig:
     ignored_rules: frozenset[str]
     exclude: tuple[str, ...]
     strict: bool
+    body_polish_lines: int
+    body_needs_work_lines: int
+    description_conflict_threshold: float
 
 
 @dataclass
@@ -67,12 +83,47 @@ class SkillContext:
     body: str = ""
     body_start_line: int = 1
     frontmatter_error: str | None = None
+    files: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
 class Rule:
     rule_id: str
     check: Callable[[SkillContext], Iterable[Finding]]
+
+
+RULE_DOCS = {
+    "frontmatter-description-trigger": (
+        "The skill description should explain when Codex should use the skill, not only what it is.",
+        "description: Validate files.",
+        "description: Validate Codex or Claude skill folders. Use when reviewing SKILL.md, scripts, references, assets, or marketplace metadata before publishing.",
+    ),
+    "frontmatter-name-folder-match": (
+        "The skill name in SKILL.md should match the folder name so installation and triggering stay predictable.",
+        "Folder: pdf-auditor; frontmatter name: document-auditor",
+        "Folder: pdf-auditor; frontmatter name: pdf-auditor",
+    ),
+    "repo-docs-outside-skill": (
+        "Repository-facing docs add noise inside a skill folder. Put README and changelog files at repository root.",
+        "skill-name/README.md",
+        "README.md at repo root, skill-name/SKILL.md inside the skill folder",
+    ),
+    "broken-internal-link": (
+        "References from SKILL.md to bundled scripts, references, assets, or relative markdown links should point to files that exist.",
+        "Use `references/schema.md` when that file is absent.",
+        "Use `references/review-checklist.md` and include that file in the skill folder.",
+    ),
+    "description-conflict": (
+        "Two skills in the same collection have very similar trigger descriptions, which can make tool selection ambiguous.",
+        "Two skills both say: Use when reviewing documents, files, and metadata.",
+        "Make each description mention distinct file types, domains, or user intents.",
+    ),
+    "agents-openai-yaml-interface-key": (
+        "OpenAI UI metadata should include display_name, short_description, and default_prompt.",
+        "interface: { display_name: My Skill }",
+        "interface: { display_name: My Skill, short_description: Audit skill folders, default_prompt: Audit this skill folder. }",
+    ),
+}
 
 
 def read_text(path: Path) -> str:
@@ -88,9 +139,15 @@ def rel(path: Path, root: Path) -> str:
 
 def line_of(text: str, pattern: re.Pattern[str]) -> int | None:
     for index, line in enumerate(text.splitlines(), start=1):
+        if "skill-auditor: ignore-line" in line:
+            continue
         if pattern.search(line):
             return index
     return None
+
+
+def has_match(text: str, pattern: re.Pattern[str]) -> bool:
+    return line_of(text, pattern) is not None
 
 
 def is_excluded(path: Path, root: Path, patterns: tuple[str, ...]) -> bool:
@@ -99,9 +156,7 @@ def is_excluded(path: Path, root: Path, patterns: tuple[str, ...]) -> bool:
 
 
 def iter_files(ctx: SkillContext) -> Iterable[Path]:
-    for path in ctx.skill_path.rglob("*"):
-        if path.is_file() and not is_excluded(path, ctx.skill_path, ctx.config.exclude):
-            yield path
+    return iter(ctx.files)
 
 
 def parse_frontmatter(text: str) -> tuple[dict | None, str, int, str | None]:
@@ -142,6 +197,9 @@ def load_config(skill_path: Path, config_path: Path | None, ignored_rules: list[
     audit_data = data.get("audit", {}) if isinstance(data.get("audit", {}), dict) else {}
     config_ignored = audit_data.get("ignore", [])
     config_exclude = audit_data.get("exclude", [])
+    body_polish_lines = int(audit_data.get("body_polish_lines", DEFAULT_BODY_POLISH_LINES))
+    body_needs_work_lines = int(audit_data.get("body_needs_work_lines", DEFAULT_BODY_NEEDS_WORK_LINES))
+    description_conflict_threshold = float(audit_data.get("description_conflict_threshold", DEFAULT_DESCRIPTION_CONFLICT_THRESHOLD))
 
     if isinstance(config_ignored, str):
         config_ignored = [config_ignored]
@@ -152,18 +210,23 @@ def load_config(skill_path: Path, config_path: Path | None, ignored_rules: list[
         ignored_rules=frozenset([*config_ignored, *ignored_rules]),
         exclude=tuple([*DEFAULT_EXCLUDES, *config_exclude]),
         strict=bool(audit_data.get("strict", False) or strict),
+        body_polish_lines=body_polish_lines,
+        body_needs_work_lines=body_needs_work_lines,
+        description_conflict_threshold=description_conflict_threshold,
     )
 
 
 def find_config(skill_path: Path) -> Path | None:
-    candidates = [
-        skill_path / ".skill-auditor.toml",
-        skill_path.parent / ".skill-auditor.toml",
-        skill_path.parents[1] / ".skill-auditor.toml" if len(skill_path.parents) > 1 else None,
-    ]
-    for candidate in candidates:
-        if candidate and candidate.exists():
+    current = skill_path.resolve()
+    if current.is_file():
+        current = current.parent
+
+    for directory in itertools.chain([current], current.parents):
+        candidate = directory / ".skill-auditor.toml"
+        if candidate.exists():
             return candidate
+        if (directory / ".git").exists():
+            break
     return None
 
 
@@ -210,7 +273,7 @@ def check_frontmatter(ctx: SkillContext) -> Iterable[Finding]:
 
 
 def check_placeholders(ctx: SkillContext) -> Iterable[Finding]:
-    if PLACEHOLDER_RE.search(ctx.skill_text):
+    if has_match(ctx.skill_text, PLACEHOLDER_RE):
         yield finding("skill-md-placeholders", "critical", ctx, ctx.skill_file, "Generated-template marker remains in SKILL.md.", line_of(ctx.skill_text, PLACEHOLDER_RE))
 
     for file_path in iter_files(ctx):
@@ -220,13 +283,16 @@ def check_placeholders(ctx: SkillContext) -> Iterable[Finding]:
             content = read_text(file_path)
         except UnicodeDecodeError:
             continue
-        if PLACEHOLDER_RE.search(content):
+        if has_match(content, PLACEHOLDER_RE):
             yield finding("resource-placeholders", "needs-work", ctx, file_path, "Generated-template marker remains in resource file.", line_of(content, PLACEHOLDER_RE))
 
 
 def check_body_size(ctx: SkillContext) -> Iterable[Finding]:
-    if len(ctx.body.splitlines()) > 500:
-        yield finding("skill-md-body-size", "needs-work", ctx, ctx.skill_file, "SKILL.md body is over 500 lines; move details into references.", ctx.body_start_line)
+    line_count = len(ctx.body.splitlines())
+    if line_count > ctx.config.body_needs_work_lines:
+        yield finding("skill-md-body-size", "needs-work", ctx, ctx.skill_file, f"SKILL.md body is over {ctx.config.body_needs_work_lines} lines; move details into references.", ctx.body_start_line)
+    elif line_count > ctx.config.body_polish_lines:
+        yield finding("skill-md-body-size-polish", "polish", ctx, ctx.skill_file, f"SKILL.md body is over {ctx.config.body_polish_lines} lines; consider moving detailed material into references.", ctx.body_start_line)
 
 
 def check_repo_docs_inside_skill(ctx: SkillContext) -> Iterable[Finding]:
@@ -265,6 +331,21 @@ def check_agents_openai_yaml(ctx: SkillContext) -> Iterable[Finding]:
         if not isinstance(value, str) or not value.strip():
             yield finding("agents-openai-yaml-interface-value", "needs-work", ctx, agents_file, f"interface.{key} should be non-empty text.")
 
+    short_description = interface.get("short_description")
+    if isinstance(short_description, str) and len(short_description) > 80:
+        yield finding("agents-openai-yaml-short-description-length", "polish", ctx, agents_file, "interface.short_description should stay concise, ideally 80 characters or fewer.")
+
+    default_prompt = interface.get("default_prompt")
+    if isinstance(default_prompt, str) and len(default_prompt.split()) < 5:
+        yield finding("agents-openai-yaml-default-prompt-detail", "polish", ctx, agents_file, "interface.default_prompt is very short; include a concrete user-style task.")
+
+    display_name = interface.get("display_name")
+    skill_name = (ctx.frontmatter or {}).get("name", ctx.skill_path.name)
+    if isinstance(display_name, str) and isinstance(skill_name, str):
+        normalized_display = re.sub(r"[^a-z0-9]+", "-", display_name.lower()).strip("-")
+        if normalized_display and skill_name not in normalized_display and normalized_display not in skill_name:
+            yield finding("agents-openai-yaml-display-name-match", "polish", ctx, agents_file, "interface.display_name should be recognizably related to the skill name.")
+
 
 def check_resource_folders(ctx: SkillContext) -> Iterable[Finding]:
     for folder in ("scripts", "references", "assets"):
@@ -287,6 +368,29 @@ def check_python_scripts(ctx: SkillContext) -> Iterable[Finding]:
             yield finding("script-python-syntax", "critical", ctx, script, f"Python syntax error: {exc.msg}.", exc.lineno)
 
 
+def check_internal_links(ctx: SkillContext) -> Iterable[Finding]:
+    if not ctx.skill_text:
+        return
+
+    candidates: list[tuple[str, int | None]] = []
+    for match in INTERNAL_LINK_RE.finditer(ctx.skill_text):
+        candidates.append((match.group(1).split("#", 1)[0], line_number_for_offset(ctx.skill_text, match.start(1))))
+    for match in RESOURCE_REF_RE.finditer(ctx.skill_text):
+        candidates.append((match.group(1).split("#", 1)[0], line_number_for_offset(ctx.skill_text, match.start(1))))
+
+    for target, line in candidates:
+        if not target or target.startswith(("./", "../")) and ".." in Path(target).parts:
+            continue
+        if target.startswith("path/to/") or target.endswith("/"):
+            continue
+        if not (ctx.skill_path / target).exists():
+            yield finding("broken-internal-link", "needs-work", ctx, ctx.skill_file, f"Referenced bundled path does not exist: {target}.", line)
+
+
+def line_number_for_offset(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
 RULES = (
     Rule("skill-file-exists", check_skill_file_exists),
     Rule("frontmatter", check_frontmatter),
@@ -296,6 +400,7 @@ RULES = (
     Rule("agents-openai-yaml", check_agents_openai_yaml),
     Rule("resource-folders", check_resource_folders),
     Rule("python-scripts", check_python_scripts),
+    Rule("internal-links", check_internal_links),
 )
 
 
@@ -304,10 +409,42 @@ def build_context(skill_path: Path, config: AuditConfig) -> SkillContext:
     skill_file = skill_path / "SKILL.md"
     ctx = SkillContext(skill_path=skill_path, config=config, skill_file=skill_file)
 
+    if skill_path.exists() and skill_path.is_dir():
+        ctx.files = tuple(path for path in skill_path.rglob("*") if path.is_file() and not is_excluded(path, skill_path, config.exclude))
+
     if skill_file.exists():
         ctx.skill_text = read_text(skill_file)
         ctx.frontmatter, ctx.body, ctx.body_start_line, ctx.frontmatter_error = parse_frontmatter(ctx.skill_text)
     return ctx
+
+
+def audit_skill_with_config(
+    skill_path: Path,
+    *,
+    config_path: Path | None = None,
+    ignored_rules: list[str] | None = None,
+    strict: bool = False,
+) -> tuple[list[Finding], AuditConfig]:
+    config = load_config(skill_path.resolve(), config_path, ignored_rules or [], strict)
+    return audit_skill_with_resolved_config(skill_path, config), config
+
+
+def audit_skill_with_resolved_config(skill_path: Path, config: AuditConfig) -> list[Finding]:
+    ctx = build_context(skill_path, config)
+
+    initial_findings = list(check_skill_file_exists(ctx))
+    if any(item.rule_id in FATAL_RULE_IDS for item in initial_findings):
+        return sorted(initial_findings, key=Finding.sort_key)
+
+    findings: list[Finding] = initial_findings
+    for rule in RULES:
+        if rule.rule_id == "skill-file-exists" or rule.rule_id in config.ignored_rules:
+            continue
+        for item in rule.check(ctx):
+            if item.rule_id not in config.ignored_rules:
+                findings.append(item)
+
+    return sorted(findings, key=Finding.sort_key)
 
 
 def audit_skill(
@@ -317,21 +454,58 @@ def audit_skill(
     ignored_rules: list[str] | None = None,
     strict: bool = False,
 ) -> list[Finding]:
-    config = load_config(skill_path.resolve(), config_path, ignored_rules or [], strict)
-    ctx = build_context(skill_path, config)
+    findings, _ = audit_skill_with_config(skill_path, config_path=config_path, ignored_rules=ignored_rules, strict=strict)
+    return findings
 
+
+def discover_skill_dirs(collection_path: Path) -> list[Path]:
+    return sorted(path for path in collection_path.iterdir() if path.is_dir() and (path / "SKILL.md").exists())
+
+
+def audit_collection(
+    collection_path: Path,
+    *,
+    config_path: Path | None = None,
+    ignored_rules: list[str] | None = None,
+    strict: bool = False,
+) -> tuple[list[Finding], AuditConfig]:
+    config = load_config(collection_path.resolve(), config_path, ignored_rules or [], strict)
     findings: list[Finding] = []
-    for rule in RULES:
-        if rule.rule_id in config.ignored_rules:
-            continue
-        for item in rule.check(ctx):
-            if item.rule_id not in config.ignored_rules:
-                findings.append(item)
+    descriptions: list[tuple[Path, str]] = []
 
-        if any(item.severity == "critical" and item.rule_id in {"skill-path-exists", "skill-path-directory", "skill-md-required"} for item in findings):
-            break
+    for skill_dir in discover_skill_dirs(collection_path):
+        skill_findings = audit_skill_with_resolved_config(skill_dir, config)
+        for item in skill_findings:
+            prefixed_path = f"{skill_dir.name}/{item.path}" if not Path(item.path).is_absolute() else item.path
+            findings.append(Finding(item.rule_id, item.severity, prefixed_path, item.message, item.line))
 
-    return sorted(findings, key=Finding.sort_key)
+        ctx = build_context(skill_dir, config)
+        description = (ctx.frontmatter or {}).get("description")
+        if isinstance(description, str):
+            descriptions.append((skill_dir, description))
+
+    for left, right in itertools.combinations(descriptions, 2):
+        score = description_similarity(left[1], right[1])
+        if score >= config.description_conflict_threshold:
+            findings.append(
+                Finding(
+                    "description-conflict",
+                    "needs-work",
+                    f"{left[0].name}/SKILL.md",
+                    f"Description overlaps with {right[0].name}/SKILL.md (similarity {score:.2f}); make trigger conditions more distinct.",
+                    2,
+                )
+            )
+
+    return sorted(findings, key=Finding.sort_key), config
+
+
+def description_similarity(left: str, right: str) -> float:
+    left_tokens = set(re.findall(r"[a-z0-9][a-z0-9_-]+", left.lower()))
+    right_tokens = set(re.findall(r"[a-z0-9][a-z0-9_-]+", right.lower()))
+    if not left_tokens or not right_tokens:
+        return 0.0
+    return len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
 
 
 def render_markdown(skill_path: Path, findings: list[Finding]) -> str:
@@ -352,6 +526,64 @@ def render_markdown(skill_path: Path, findings: list[Finding]) -> str:
     return "\n".join(lines).rstrip()
 
 
+def render_sarif(findings: list[Finding]) -> str:
+    rules = {}
+    for item in findings:
+        rules.setdefault(
+            item.rule_id,
+            {
+                "id": item.rule_id,
+                "name": item.rule_id,
+                "shortDescription": {"text": item.rule_id},
+                "help": {"text": RULE_DOCS.get(item.rule_id, (item.message, "", ""))[0]},
+            },
+        )
+
+    level_by_severity = {"critical": "error", "needs-work": "warning", "polish": "note"}
+    sarif = {
+        "version": "2.1.0",
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "skill-auditor",
+                        "informationUri": "https://github.com/xiaoshi-11111111/codex-skill-auditor",
+                        "semanticVersion": __version__,
+                        "rules": list(rules.values()),
+                    }
+                },
+                "results": [
+                    {
+                        "ruleId": item.rule_id,
+                        "level": level_by_severity.get(item.severity, "warning"),
+                        "message": {"text": item.message},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": item.path},
+                                    "region": {"startLine": item.line or 1},
+                                }
+                            }
+                        ],
+                    }
+                    for item in findings
+                ],
+            }
+        ],
+    }
+    return json.dumps(sarif, indent=2)
+
+
+def explain_rule(rule_id: str) -> str:
+    doc = RULE_DOCS.get(rule_id)
+    if not doc:
+        known = ", ".join(sorted(RULE_DOCS))
+        return f"Unknown rule id: {rule_id}\nKnown explainable rules: {known}"
+    explanation, bad, good = doc
+    return f"# {rule_id}\n\n{explanation}\n\nBad:\n{bad}\n\nGood:\n{good}"
+
+
 def should_fail(findings: list[Finding], strict: bool) -> bool:
     failing = {"critical", "needs-work"} if strict else {"critical"}
     return any(item.severity in failing for item in findings)
@@ -359,19 +591,39 @@ def should_fail(findings: list[Finding], strict: bool) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Audit a Codex skill folder.")
-    parser.add_argument("skill_path", type=Path, help="Path to a skill folder containing SKILL.md")
-    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    parser.add_argument("skill_path", nargs="?", type=Path, help="Path to a skill folder containing SKILL.md")
+    parser.add_argument("--format", choices=("markdown", "json", "sarif"), default="markdown")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero for needs-work findings as well as critical findings.")
     parser.add_argument("--ignore", action="append", default=[], metavar="RULE_ID", help="Ignore a rule or finding id. Can be passed more than once.")
     parser.add_argument("--config", type=Path, help="Path to a .skill-auditor.toml config file.")
+    parser.add_argument("--collection", action="store_true", help="Treat skill_path as a directory containing multiple skill folders and check trigger conflicts.")
+    parser.add_argument("--version", action="version", version=f"skill-auditor {__version__}")
+    parser.add_argument("--explain", metavar="RULE_ID", help="Explain a rule id with bad and good examples, then exit.")
     args = parser.parse_args()
 
-    findings = audit_skill(args.skill_path, config_path=args.config, ignored_rules=args.ignore, strict=args.strict)
+    if args.explain:
+        print(explain_rule(args.explain))
+        return 0 if args.explain in RULE_DOCS else 1
+
+    if args.skill_path is None:
+        parser.error("skill_path is required unless --explain is used")
+
+    if yaml is None:
+        print("PyYAML is required. Install it with: python -m pip install PyYAML", file=sys.stderr)
+        return 2
+
+    if args.collection:
+        findings, config = audit_collection(args.skill_path, config_path=args.config, ignored_rules=args.ignore, strict=args.strict)
+    else:
+        findings, config = audit_skill_with_config(args.skill_path, config_path=args.config, ignored_rules=args.ignore, strict=args.strict)
+
     if args.format == "json":
         print(json.dumps([asdict(item) for item in findings], indent=2))
+    elif args.format == "sarif":
+        print(render_sarif(findings))
     else:
         print(render_markdown(args.skill_path, findings))
-    return 1 if should_fail(findings, load_config(args.skill_path.resolve(), args.config, args.ignore, args.strict).strict) else 0
+    return 1 if should_fail(findings, config.strict) else 0
 
 
 if __name__ == "__main__":

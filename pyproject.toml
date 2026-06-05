@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codex-skill-auditor"
+version = "0.2.0"
+description = "Audit Codex and Claude-style skill folders before publishing."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "xiaoshi-11111111" }]
+dependencies = ["PyYAML>=6.0"]
+keywords = ["codex", "skills", "claude", "lint", "audit"]
+
+[project.urls]
+Homepage = "https://github.com/xiaoshi-11111111/codex-skill-auditor"
+Issues = "https://github.com/xiaoshi-11111111/codex-skill-auditor/issues"
+
+[project.scripts]
+skill-auditor = "skill_auditor.cli:main"
+csa = "skill_auditor.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "skills/codex-skill-auditor/scripts" }
+py-modules = ["audit_skill"]
+
+[tool.setuptools.packages.find]
+where = ["skills/codex-skill-auditor/scripts"]
+include = ["skill_auditor*"]

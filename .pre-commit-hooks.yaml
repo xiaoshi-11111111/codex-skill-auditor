@@ -1,0 +1,9 @@
+- id: skill-auditor
+  name: Skill Auditor
+  description: Audit Codex and Claude-style skill folders.
+  entry: csa
+  language: python
+  additional_dependencies:
+    - PyYAML>=6.0
+  pass_filenames: false
+  args: ["skills", "--collection", "--strict"]

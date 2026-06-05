@@ -1,0 +1,28 @@
+name: Skill Auditor
+description: Audit Codex and Claude-style skill folders.
+inputs:
+  path:
+    description: Skill folder or collection path to audit.
+    required: false
+    default: skills
+  collection:
+    description: Treat path as a collection of skill folders.
+    required: false
+    default: "true"
+  strict:
+    description: Fail on needs-work findings as well as critical findings.
+    required: false
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Install Skill Auditor
+      shell: bash
+      run: python -m pip install "$GITHUB_ACTION_PATH"
+    - name: Run Skill Auditor
+      shell: bash
+      run: |
+        args=("${{ inputs.path }}")
+        if [ "${{ inputs.collection }}" = "true" ]; then args+=("--collection"); fi
+        if [ "${{ inputs.strict }}" = "true" ]; then args+=("--strict"); fi
+        csa "${args[@]}"

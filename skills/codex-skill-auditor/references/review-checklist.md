@@ -7,6 +7,7 @@ Use this checklist after running `scripts/audit_skill.py`.
 - The `description` explains both capability and trigger conditions.
 - Trigger terms include relevant file types, domains, tools, or user intents.
 - The skill name is short, specific, and lower hyphen-case.
+- Related skills in the same collection have distinct trigger descriptions.
 
 ## Loading
 
@@ -14,6 +15,7 @@ Use this checklist after running `scripts/audit_skill.py`.
 - Long reference material is moved into `references/`.
 - Every referenced resource path exists.
 - No placeholder sections remain.
+- Internal markdown links and bundled resource references resolve.
 
 ## Execution
 
@@ -22,6 +24,7 @@ Use this checklist after running `scripts/audit_skill.py`.
 - Commands in `SKILL.md` can be run from the expected working directory.
 - Validation steps are explicit.
 - CI uses strict mode for release checks.
+- SARIF output is generated when GitHub Code Scanning annotations are desired.
 
 ## Publication
 
