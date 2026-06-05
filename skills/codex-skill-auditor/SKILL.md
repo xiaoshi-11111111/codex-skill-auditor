@@ -79,9 +79,24 @@ When reporting issues, lead with actionable findings:
 
 Use file paths and line numbers when available. Keep the summary short and include the validation command that was run.
 
-Use `--strict` for release or CI checks. Use `--ignore RULE_ID` or `.skill-auditor.toml` only when a finding is intentionally accepted and the reason is clear. Use `--explain RULE_ID` when a rule needs examples. Use `--collection` when reviewing a directory of skills for trigger-description conflicts.
+Use `--strict` for release or CI checks. Use `--ignore RULE_ID` or `.skill-auditor.toml` only when a finding is intentionally accepted and the reason is clear. Use `--explain RULE_ID` when a rule needs examples. Use `--collection` when reviewing a directory of skills for trigger-description conflicts. Use `--fix` to apply safe mechanical fixes (name/folder mismatch, empty resource directories, misplaced repo docs).
+
+## Common Mistakes
+
+- **Summarizing the workflow in the description.** Empirically, agents follow the description and skip the SKILL.md body. The description must describe *when* to trigger, not *what* the skill does. Run `csa explain frontmatter-description-summarizes-workflow` for examples.
+- **First-person voice in the description.** The description is injected into the system prompt at session start; write in third person.
+- **Noun-style skill names.** Names like `skill-creation` or `async-test-helpers` trigger less reliably than `creating-skills` or `waiting-on-conditions`. Run `csa explain frontmatter-name-active-voice`.
+- **No "When NOT to use" section.** Skills with explicit failure modes are measurably less susceptible to agent rationalization. Add one even if short.
+- **Over-broad triggers in a collection.** Two skills with similar descriptions cause ambiguous tool selection. Run `csa <collection-root> --collection` to detect overlaps.
+
+## When NOT to Use
+
+- The skill folder is still being scaffolded and you have not yet written real triggers. Run `csa init` first and edit the placeholders.
+- You are auditing a Markdown document that is not a skill (no `SKILL.md` at the path root).
+- You need behavioral / triggering evaluation rather than static structural checks. This skill performs static analysis only; behavioral pressure testing is a separate concern (see roadmap in README).
 
 ## References
 
 - Use `references/review-checklist.md` for a compact manual checklist.
 - Use `scripts/audit_skill.py` for automated structure checks.
+- Run `csa rules` to list every rule id; `csa explain <rule>` to see BAD/GOOD examples; `csa doctor` to diagnose the local environment.

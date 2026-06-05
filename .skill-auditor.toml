@@ -1,9 +1,14 @@
 [audit]
 strict = false
-ignore = []
+# The skill folder is named codex-skill-auditor for historical / SEO reasons, so the
+# verb-first active-voice rule does not apply to ourselves. We still ship the rule
+# for downstream users.
+ignore = ["frontmatter-name-active-voice"]
 body_polish_lines = 200
 body_needs_work_lines = 500
 description_conflict_threshold = 0.6
+frontmatter_char_limit = 1024
+description_char_limit = 500
 exclude = [
   "**/.venv/**",
   "**/node_modules/**",

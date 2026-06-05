@@ -6,21 +6,23 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
-import json
-import re
 import itertools
+import json
+import os
+import re
+import shutil
 import sys
 import tomllib
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable, Iterable
 
 try:
     import yaml
 except ImportError:  # pragma: no cover - exercised only in dependency-free environments
     yaml = None
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 PLACEHOLDER_TERMS = (
@@ -45,9 +47,84 @@ DEFAULT_EXCLUDES = ("**/.git/**", "**/__pycache__/**", "**/.pytest_cache/**", "*
 DEFAULT_BODY_POLISH_LINES = 200
 DEFAULT_BODY_NEEDS_WORK_LINES = 500
 DEFAULT_DESCRIPTION_CONFLICT_THRESHOLD = 0.6
+DEFAULT_FRONTMATTER_CHAR_LIMIT = 1024
+DEFAULT_DESCRIPTION_CHAR_LIMIT = 500
 INTERNAL_LINK_RE = re.compile(r"\[[^\]]+\]\((?!https?://|mailto:|#)([^)]+)\)")
 RESOURCE_REF_RE = re.compile(r"`((?:scripts|references|assets|agents)/[^`]+)`")
 FATAL_RULE_IDS = {"skill-path-exists", "skill-path-directory", "skill-md-required"}
+
+# CSO (Claude Search Optimization) — description must describe "when", not "what/how"
+# Process nouns that suggest the description is summarizing a workflow rather than a trigger condition.
+WORKFLOW_PROCESS_TERMS = (
+    "workflow",
+    "process",
+    "pipeline",
+    "phases",
+    "stages",
+)
+# Action verbs that, when used to describe the skill's own behavior, indicate workflow summarization.
+WORKFLOW_ACTION_VERBS = (
+    "dispatches",
+    "executes",
+    "produces",
+    "generates",
+    "orchestrates",
+    "coordinates",
+    "manages",
+)
+# Step connectors signal "first do X, then Y" — also a workflow summary signature.
+WORKFLOW_STEP_CONNECTORS_RE = re.compile(
+    r"\b(then|first|next|finally|afterward|afterwards)\b[, ]",
+    re.IGNORECASE,
+)
+FIRST_PERSON_RE = re.compile(
+    r"(?<![A-Za-z])(I|me|my|mine|we|us|our|ours)(?![A-Za-z])"
+)
+# Verb-first / active-voice naming. A name is acceptable if any token ends with -ing
+# (creating-skills, condition-based-waiting) OR the first token is a known verb.
+ACTIVE_VOICE_FIRST_VERBS = frozenset(
+    {
+        "use",
+        "audit",
+        "review",
+        "create",
+        "edit",
+        "validate",
+        "check",
+        "build",
+        "test",
+        "run",
+        "find",
+        "list",
+        "show",
+        "make",
+        "write",
+        "read",
+        "fix",
+        "convert",
+        "compile",
+        "parse",
+        "lint",
+        "format",
+        "render",
+        "debug",
+        "monitor",
+        "watch",
+        "deploy",
+        "publish",
+        "search",
+        "filter",
+        "generate",
+        "translate",
+        "summarize",
+    }
+)
+# Anti-pattern / "when NOT to use" / common-mistakes headings — both English and Chinese.
+ANTIPATTERN_HEADINGS_RE = re.compile(
+    r"^#{1,6}\s+(common\s+mistakes|red\s+flags?|pitfalls|anti[-\s]?patterns?|"
+    r"when\s+not\s+to\s+use|gotchas|caveats|常见错误|反模式|注意事项|易错点)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -71,6 +148,8 @@ class AuditConfig:
     body_polish_lines: int
     body_needs_work_lines: int
     description_conflict_threshold: float
+    frontmatter_char_limit: int = DEFAULT_FRONTMATTER_CHAR_LIMIT
+    description_char_limit: int = DEFAULT_DESCRIPTION_CHAR_LIMIT
 
 
 @dataclass
@@ -122,6 +201,38 @@ RULE_DOCS = {
         "OpenAI UI metadata should include display_name, short_description, and default_prompt.",
         "interface: { display_name: My Skill }",
         "interface: { display_name: My Skill, short_description: Audit skill folders, default_prompt: Audit this skill folder. }",
+    ),
+    "frontmatter-char-limit": (
+        "agentskills.io specifies a 1024-character limit on the YAML frontmatter so it loads cheaply.",
+        "name + multi-paragraph description = 1800 chars",
+        "name + description compressed to ~600 chars; move detail into the SKILL.md body or references/.",
+    ),
+    "frontmatter-description-first-person": (
+        "Description is injected into the system prompt at session start, so it must be third person.",
+        "description: I help review Codex skill folders before publishing.",
+        "description: Use when reviewing Codex skill folders before publishing.",
+    ),
+    "frontmatter-description-summarizes-workflow": (
+        "Summarizing the workflow in the description causes agents to follow the description and skip "
+        "the SKILL.md body. The description must describe *when* to trigger, not *what* the skill does.",
+        "description: Use when executing plans - dispatches subagent per task with code review between tasks.",
+        "description: Use when executing implementation plans with independent tasks in the current session.",
+    ),
+    "frontmatter-description-length": (
+        "Keep description under ~500 characters so it loads cheaply into every conversation.",
+        "description with 4 sentences and 700 characters listing every trigger.",
+        "description with one tight 'Use when ...' sentence under 500 chars.",
+    ),
+    "frontmatter-name-active-voice": (
+        "Verb-first / active-voice names trigger better. Use a known verb or any -ing token.",
+        "skill-creation / async-test-helpers / pdf-toolkit",
+        "creating-skills / waiting-on-conditions / auditing-pdfs",
+    ),
+    "skill-md-anti-patterns": (
+        "Skills with explicit failure modes (Common Mistakes / Red Flags / When NOT to use) "
+        "are measurably less susceptible to agent rationalization.",
+        "Body lists only the happy path.",
+        "Body includes a 'Common Mistakes' or 'When NOT to use' section near the end.",
     ),
 }
 
@@ -200,6 +311,8 @@ def load_config(skill_path: Path, config_path: Path | None, ignored_rules: list[
     body_polish_lines = int(audit_data.get("body_polish_lines", DEFAULT_BODY_POLISH_LINES))
     body_needs_work_lines = int(audit_data.get("body_needs_work_lines", DEFAULT_BODY_NEEDS_WORK_LINES))
     description_conflict_threshold = float(audit_data.get("description_conflict_threshold", DEFAULT_DESCRIPTION_CONFLICT_THRESHOLD))
+    frontmatter_char_limit = int(audit_data.get("frontmatter_char_limit", DEFAULT_FRONTMATTER_CHAR_LIMIT))
+    description_char_limit = int(audit_data.get("description_char_limit", DEFAULT_DESCRIPTION_CHAR_LIMIT))
 
     if isinstance(config_ignored, str):
         config_ignored = [config_ignored]
@@ -213,6 +326,8 @@ def load_config(skill_path: Path, config_path: Path | None, ignored_rules: list[
         body_polish_lines=body_polish_lines,
         body_needs_work_lines=body_needs_work_lines,
         description_conflict_threshold=description_conflict_threshold,
+        frontmatter_char_limit=frontmatter_char_limit,
+        description_char_limit=description_char_limit,
     )
 
 
@@ -270,6 +385,175 @@ def check_frontmatter(ctx: SkillContext) -> Iterable[Finding]:
         yield finding("frontmatter-description-detail", "needs-work", ctx, ctx.skill_file, "Description is short; include capability and trigger conditions.", 2)
     elif "use when" not in description.lower() and "when" not in description.lower():
         yield finding("frontmatter-description-trigger", "needs-work", ctx, ctx.skill_file, "Description should include when Codex should use the skill.", 2)
+
+
+def check_frontmatter_size(ctx: SkillContext) -> Iterable[Finding]:
+    """agentskills.io spec: frontmatter total length should fit within 1024 chars."""
+    raw = extract_raw_frontmatter(ctx.skill_text)
+    if raw is None:
+        return
+    limit = ctx.config.frontmatter_char_limit
+    if len(raw) > limit:
+        yield finding(
+            "frontmatter-char-limit",
+            "needs-work",
+            ctx,
+            ctx.skill_file,
+            f"Frontmatter is {len(raw)} characters; agentskills.io specifies a {limit}-character limit.",
+            1,
+        )
+
+
+def check_description_cso(ctx: SkillContext) -> Iterable[Finding]:
+    """Claude Search Optimization: description should describe *when*, not *what/how*.
+
+    Detects three signals that the description is summarizing the skill's workflow,
+    which empirically causes agents to follow the description instead of the SKILL.md body.
+    """
+    description = (ctx.frontmatter or {}).get("description")
+    if not isinstance(description, str) or not description.strip():
+        return
+
+    lowered = description.lower()
+
+    # Signal 1: first-person voice (description is system-prompt-injected; must be third person).
+    if FIRST_PERSON_RE.search(description):
+        yield finding(
+            "frontmatter-description-first-person",
+            "needs-work",
+            ctx,
+            ctx.skill_file,
+            "Description uses first person; rewrite in third person (it is injected into the system prompt).",
+            2,
+        )
+
+    # Signal 2: process nouns ("workflow", "process", "pipeline") — almost always summarizing.
+    process_hits = [term for term in WORKFLOW_PROCESS_TERMS if re.search(rf"\b{term}\b", lowered)]
+    if process_hits:
+        yield finding(
+            "frontmatter-description-summarizes-workflow",
+            "needs-work",
+            ctx,
+            ctx.skill_file,
+            (
+                f"Description mentions {process_hits[0]!r}; describe trigger conditions, not the workflow. "
+                "Agents will follow the description and skip the SKILL.md body."
+            ),
+            2,
+        )
+        return
+
+    # Signal 3: two or more workflow action verbs in one description = workflow summary.
+    verb_hits = [verb for verb in WORKFLOW_ACTION_VERBS if re.search(rf"\b{verb}\b", lowered)]
+    if len(verb_hits) >= 2:
+        yield finding(
+            "frontmatter-description-summarizes-workflow",
+            "needs-work",
+            ctx,
+            ctx.skill_file,
+            (
+                f"Description chains workflow verbs ({', '.join(verb_hits[:3])}); describe when to trigger, "
+                "not what the skill does step by step."
+            ),
+            2,
+        )
+        return
+
+    # Signal 4: step connectors ("then ... next ...") are also workflow signatures.
+    if WORKFLOW_STEP_CONNECTORS_RE.search(description):
+        yield finding(
+            "frontmatter-description-summarizes-workflow",
+            "polish",
+            ctx,
+            ctx.skill_file,
+            "Description uses step connectors like 'then' or 'next'; consider replacing with trigger conditions.",
+            2,
+        )
+
+
+def check_description_length(ctx: SkillContext) -> Iterable[Finding]:
+    """Keep description under the configured character limit so it loads fast."""
+    description = (ctx.frontmatter or {}).get("description")
+    if not isinstance(description, str):
+        return
+    limit = ctx.config.description_char_limit
+    if len(description) > limit:
+        yield finding(
+            "frontmatter-description-length",
+            "polish",
+            ctx,
+            ctx.skill_file,
+            f"Description is {len(description)} characters; keep under {limit} so agents load it cheaply.",
+            2,
+        )
+
+
+def check_name_active_voice(ctx: SkillContext) -> Iterable[Finding]:
+    """Verb-first / active-voice naming — Superpowers convention.
+
+    Acceptable: any token ends with `ing`, OR the first token is a known verb.
+    Otherwise the name reads as a noun (skill-creation, async-test-helpers) which
+    has measurably worse trigger characteristics.
+    """
+    name = (ctx.frontmatter or {}).get("name")
+    if not isinstance(name, str) or not name:
+        return
+    tokens = name.lower().split("-")
+    has_gerund = any(token.endswith("ing") and len(token) > 4 for token in tokens)
+    first_is_verb = tokens and tokens[0] in ACTIVE_VOICE_FIRST_VERBS
+    if has_gerund or first_is_verb:
+        return
+    yield finding(
+        "frontmatter-name-active-voice",
+        "polish",
+        ctx,
+        ctx.skill_file,
+        (
+            f"Name '{name}' reads like a noun. Verb-first / -ing names trigger better "
+            "(e.g. 'auditing-skills' instead of 'skill-auditor')."
+        ),
+        1,
+    )
+
+
+def check_anti_patterns_section(ctx: SkillContext) -> Iterable[Finding]:
+    """Encourage at least one anti-pattern / red-flag / 'when NOT to use' section.
+
+    Superpowers found that skills with explicit failure modes are less susceptible
+    to agent rationalization. Only flag when the body is substantial enough that
+    the omission is meaningful.
+    """
+    if not ctx.body:
+        return
+    line_count = len(ctx.body.splitlines())
+    if line_count < 60:
+        return
+    if ANTIPATTERN_HEADINGS_RE.search(ctx.body):
+        return
+    yield finding(
+        "skill-md-anti-patterns",
+        "polish",
+        ctx,
+        ctx.skill_file,
+        (
+            "Consider adding a 'Common Mistakes', 'Red Flags', or 'When NOT to use' section. "
+            "Explicit failure modes reduce agent rationalization."
+        ),
+        ctx.body_start_line,
+    )
+
+
+def extract_raw_frontmatter(text: str) -> str | None:
+    """Return the YAML frontmatter body (between the --- fences) or None if absent."""
+    if not text:
+        return None
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for index, line in enumerate(lines[1:], start=1):
+        if line.strip() == "---":
+            return "\n".join(lines[1:index])
+    return None
 
 
 def check_placeholders(ctx: SkillContext) -> Iterable[Finding]:
@@ -394,8 +678,13 @@ def line_number_for_offset(text: str, offset: int) -> int:
 RULES = (
     Rule("skill-file-exists", check_skill_file_exists),
     Rule("frontmatter", check_frontmatter),
+    Rule("frontmatter-size", check_frontmatter_size),
+    Rule("description-cso", check_description_cso),
+    Rule("description-length", check_description_length),
+    Rule("name-active-voice", check_name_active_voice),
     Rule("placeholders", check_placeholders),
     Rule("body-size", check_body_size),
+    Rule("anti-patterns", check_anti_patterns_section),
     Rule("repo-docs", check_repo_docs_inside_skill),
     Rule("agents-openai-yaml", check_agents_openai_yaml),
     Rule("resource-folders", check_resource_folders),
@@ -508,6 +797,182 @@ def description_similarity(left: str, right: str) -> float:
     return len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
 
 
+# ---------------------------------------------------------------------------
+# Auto-fix
+# ---------------------------------------------------------------------------
+
+FIXABLE_RULE_IDS = frozenset(
+    {
+        "frontmatter-name-folder-match",
+        "resource-folder-empty",
+        "repo-docs-outside-skill",
+    }
+)
+
+
+@dataclass
+class FixResult:
+    rule_id: str
+    path: str
+    action: str
+    applied: bool
+    detail: str = ""
+
+
+def apply_fixes(
+    skill_path: Path,
+    findings: list[Finding],
+    *,
+    dry_run: bool = False,
+) -> list[FixResult]:
+    """Apply safe automatic fixes for a subset of rule violations.
+
+    Only edits files that are clearly mechanical to fix. Anything that requires
+    interpretation (e.g. rewriting a description) is left to the human.
+    """
+    results: list[FixResult] = []
+    skill_path = skill_path.resolve()
+
+    for item in findings:
+        if item.rule_id not in FIXABLE_RULE_IDS:
+            continue
+
+        if item.rule_id == "frontmatter-name-folder-match":
+            results.append(_fix_name_folder_match(skill_path, dry_run=dry_run))
+        elif item.rule_id == "resource-folder-empty":
+            results.append(_fix_resource_folder_empty(skill_path, item.path, dry_run=dry_run))
+        elif item.rule_id == "repo-docs-outside-skill":
+            results.append(_fix_repo_docs_outside_skill(skill_path, item.path, dry_run=dry_run))
+
+    return results
+
+
+def _fix_name_folder_match(skill_path: Path, *, dry_run: bool) -> FixResult:
+    skill_file = skill_path / "SKILL.md"
+    if not skill_file.exists():
+        return FixResult("frontmatter-name-folder-match", "SKILL.md", "rewrite-name", False, "SKILL.md missing")
+    text = skill_file.read_text(encoding="utf-8")
+    new_text, n = re.subn(
+        r"(?m)^(name:\s*)([^\n#]+)(\s*(?:#.*)?)$",
+        lambda m: f"{m.group(1)}{skill_path.name}{m.group(3) or ''}",
+        text,
+        count=1,
+    )
+    if n == 0:
+        return FixResult("frontmatter-name-folder-match", "SKILL.md", "rewrite-name", False, "name field not found")
+    if not dry_run:
+        skill_file.write_text(new_text, encoding="utf-8")
+    return FixResult(
+        "frontmatter-name-folder-match",
+        "SKILL.md",
+        "rewrite-name",
+        True,
+        f"name -> {skill_path.name}",
+    )
+
+
+def _fix_resource_folder_empty(skill_path: Path, rel_path: str, *, dry_run: bool) -> FixResult:
+    target = skill_path / rel_path
+    if not target.exists():
+        return FixResult("resource-folder-empty", rel_path, "rmdir", False, "already gone")
+    try:
+        if not any(target.iterdir()):
+            if not dry_run:
+                target.rmdir()
+            return FixResult("resource-folder-empty", rel_path, "rmdir", True, "")
+    except OSError as exc:
+        return FixResult("resource-folder-empty", rel_path, "rmdir", False, str(exc))
+    return FixResult("resource-folder-empty", rel_path, "rmdir", False, "not empty")
+
+
+def _fix_repo_docs_outside_skill(skill_path: Path, rel_path: str, *, dry_run: bool) -> FixResult:
+    source = skill_path / rel_path
+    if not source.exists():
+        return FixResult("repo-docs-outside-skill", rel_path, "move", False, "missing")
+    parent = skill_path.parent
+    destination = parent / source.name
+    if destination.exists():
+        return FixResult(
+            "repo-docs-outside-skill",
+            rel_path,
+            "move",
+            False,
+            f"destination {destination.name} already exists at parent",
+        )
+    if not dry_run:
+        shutil.move(str(source), str(destination))
+    return FixResult("repo-docs-outside-skill", rel_path, "move", True, f"moved to ../{source.name}")
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+ANSI_COLORS = {
+    "critical": "31",  # red
+    "needs-work": "33",  # yellow
+    "polish": "34",  # blue
+    "bold": "1",
+    "dim": "2",
+    "reset": "0",
+}
+
+
+def color_enabled(force: bool | None) -> bool:
+    if force is True:
+        return True
+    if force is False:
+        return False
+    if os.environ.get("NO_COLOR"):
+        return False
+    if not hasattr(sys.stdout, "isatty"):
+        return False
+    return sys.stdout.isatty()
+
+
+def _wrap(text: str, code: str, enable: bool) -> str:
+    if not enable:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def render_ansi(skill_path: Path, findings: list[Finding], *, color: bool = True) -> str:
+    bold = lambda s: _wrap(s, ANSI_COLORS["bold"], color)
+    dim = lambda s: _wrap(s, ANSI_COLORS["dim"], color)
+    header = bold(f"# Audit: {skill_path}")
+    if not findings:
+        return f"{header}\n\n{_wrap('✓ No issues found.', ANSI_COLORS['polish'], color)}"
+
+    counts = {"critical": 0, "needs-work": 0, "polish": 0}
+    for item in findings:
+        counts[item.severity] = counts.get(item.severity, 0) + 1
+    summary_parts = []
+    for sev in ("critical", "needs-work", "polish"):
+        if counts.get(sev):
+            summary_parts.append(_wrap(f"{counts[sev]} {sev}", ANSI_COLORS[sev], color))
+    summary = "  ".join(summary_parts)
+
+    lines = [header, "", summary, ""]
+    badges = {"critical": "✗", "needs-work": "!", "polish": "·"}
+    for severity in ("critical", "needs-work", "polish"):
+        group = [f for f in findings if f.severity == severity]
+        if not group:
+            continue
+        lines.append(bold(_wrap(f"## {severity}", ANSI_COLORS[severity], color)))
+        for item in group:
+            location = item.path if item.line is None else f"{item.path}:{item.line}"
+            badge = _wrap(badges.get(severity, "-"), ANSI_COLORS[severity], color)
+            rid = dim(f"[{item.rule_id}]")
+            lines.append(f"  {badge} {location} {rid}")
+            lines.append(f"     {item.message}")
+            if item.rule_id in FIXABLE_RULE_IDS:
+                lines.append(dim("     💡 csa fix " + str(skill_path) + "  # 可自动修复"))
+            if item.rule_id in RULE_DOCS:
+                lines.append(dim(f"     ↳ csa explain {item.rule_id}"))
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
 def render_markdown(skill_path: Path, findings: list[Finding]) -> str:
     lines = [f"# Audit: {skill_path}", ""]
     if not findings:
@@ -581,7 +1046,210 @@ def explain_rule(rule_id: str) -> str:
         known = ", ".join(sorted(RULE_DOCS))
         return f"Unknown rule id: {rule_id}\nKnown explainable rules: {known}"
     explanation, bad, good = doc
-    return f"# {rule_id}\n\n{explanation}\n\nBad:\n{bad}\n\nGood:\n{good}"
+    fixable = " (auto-fixable with --fix)" if rule_id in FIXABLE_RULE_IDS else ""
+    return f"# {rule_id}{fixable}\n\n{explanation}\n\nBad:\n{bad}\n\nGood:\n{good}"
+
+
+# ---------------------------------------------------------------------------
+# `csa rules` / `csa doctor` / `csa init`
+# ---------------------------------------------------------------------------
+
+RULE_TAGS = {
+    "skill-md-required": ("structure", "critical"),
+    "skill-path-exists": ("structure", "critical"),
+    "skill-path-directory": ("structure", "critical"),
+    "frontmatter-valid-yaml": ("frontmatter", "critical"),
+    "frontmatter-name-required": ("frontmatter", "critical"),
+    "frontmatter-name-format": ("frontmatter", "critical"),
+    "frontmatter-name-folder-match": ("frontmatter", "fixable"),
+    "frontmatter-extra-key": ("frontmatter",),
+    "frontmatter-description-required": ("frontmatter", "critical"),
+    "frontmatter-description-string": ("frontmatter", "critical"),
+    "frontmatter-description-detail": ("frontmatter",),
+    "frontmatter-description-trigger": ("frontmatter", "cso"),
+    "frontmatter-description-first-person": ("frontmatter", "cso"),
+    "frontmatter-description-summarizes-workflow": ("frontmatter", "cso"),
+    "frontmatter-description-length": ("frontmatter", "cso"),
+    "frontmatter-name-active-voice": ("frontmatter", "cso"),
+    "frontmatter-char-limit": ("frontmatter", "spec"),
+    "skill-md-placeholders": ("content", "critical"),
+    "resource-placeholders": ("content",),
+    "skill-md-body-size": ("content",),
+    "skill-md-body-size-polish": ("content",),
+    "skill-md-anti-patterns": ("content", "quality"),
+    "repo-docs-outside-skill": ("layout", "fixable"),
+    "agents-openai-yaml-present": ("openai",),
+    "agents-openai-yaml-parseable": ("openai", "critical"),
+    "agents-openai-yaml-interface": ("openai",),
+    "agents-openai-yaml-interface-key": ("openai",),
+    "agents-openai-yaml-interface-value": ("openai",),
+    "agents-openai-yaml-short-description-length": ("openai",),
+    "agents-openai-yaml-default-prompt-detail": ("openai",),
+    "agents-openai-yaml-display-name-match": ("openai",),
+    "resource-folder-empty": ("layout", "fixable"),
+    "script-python-syntax": ("scripts", "critical"),
+    "broken-internal-link": ("content",),
+    "description-conflict": ("collection",),
+}
+
+
+def list_rules(tag: str | None = None) -> str:
+    """Return a tabular listing of every known rule id grouped by category."""
+    rows = []
+    for rule_id, tags in sorted(RULE_TAGS.items()):
+        if tag and tag not in tags:
+            continue
+        doc = RULE_DOCS.get(rule_id, ("", "", ""))[0]
+        flags = ",".join(t for t in tags if t in {"critical", "fixable", "cso", "spec", "quality"})
+        rows.append((rule_id, flags, doc[:80]))
+    if not rows:
+        return f"No rules match tag {tag!r}."
+    rule_w = max(len(r[0]) for r in rows)
+    flag_w = max(len(r[1]) for r in rows) if rows else 0
+    out = ["{:<{rw}}  {:<{fw}}  {}".format("rule id", "flags", "description", rw=rule_w, fw=flag_w)]
+    out.append("-" * (rule_w + flag_w + 50))
+    for rule_id, flags, doc in rows:
+        out.append("{:<{rw}}  {:<{fw}}  {}".format(rule_id, flags, doc, rw=rule_w, fw=flag_w))
+    out.append("")
+    out.append(
+        f"{len(rows)} rules. Tags: critical, fixable, cso, spec, quality, frontmatter, "
+        "content, layout, openai, scripts, collection."
+    )
+    return "\n".join(out)
+
+
+def run_doctor() -> str:
+    """Diagnose the local environment in one shot — mirrors brew/git/cargo doctor."""
+    lines = [f"# skill-auditor doctor (v{__version__})", ""]
+
+    py = sys.version.split()[0]
+    py_ok = sys.version_info >= (3, 11)
+    lines.append(("✓ " if py_ok else "✗ ") + f"Python {py} (requires >= 3.11)")
+
+    if yaml is not None:
+        version = getattr(yaml, "__version__", "?")
+        lines.append(f"✓ PyYAML {version}")
+    else:
+        lines.append("✗ PyYAML missing — install with `pip install PyYAML`")
+
+    cwd = Path.cwd()
+    config = find_config(cwd)
+    if config:
+        lines.append(f"✓ config: {config}")
+    else:
+        lines.append(f"· no .skill-auditor.toml found above {cwd}")
+
+    skills_root = cwd / "skills"
+    if skills_root.exists():
+        skill_dirs = discover_skill_dirs(skills_root)
+        lines.append(f"✓ skills/ contains {len(skill_dirs)} skill folder(s)")
+        for path in skill_dirs:
+            lines.append(f"    - {path.name}")
+    else:
+        lines.append("· no skills/ directory at cwd (that's fine if you audit individual folders)")
+
+    lines.append("")
+    lines.append("Rule inventory:")
+    lines.append(f"  total:    {len(RULE_TAGS)} rules")
+    lines.append(f"  fixable:  {len(FIXABLE_RULE_IDS)} (try --fix)")
+    lines.append(f"  cso:      {sum(1 for tags in RULE_TAGS.values() if 'cso' in tags)}")
+    lines.append("")
+    lines.append("Common commands:")
+    lines.append("  csa skills/my-skill              audit one skill")
+    lines.append("  csa skills --collection          audit a collection and detect overlaps")
+    lines.append("  csa skills/my-skill --fix        apply safe automatic fixes")
+    lines.append("  csa rules                        list every rule id")
+    lines.append("  csa explain <rule-id>            show BAD/GOOD examples for a rule")
+    lines.append("  csa init my-new-skill            scaffold a new skill folder")
+    return "\n".join(lines)
+
+
+SKILL_INIT_TEMPLATE = """\
+---
+name: {name}
+description: Use when [describe the trigger conditions, file types, or user intents that should activate this skill in third person].
+---
+
+# {title}
+
+## Overview
+
+One or two sentences: what this skill is for and the core principle behind it.
+
+## When to Use
+
+- Triggering symptom or context
+- Another concrete trigger
+- When NOT to use (so the agent does not over-trigger)
+
+## Quick Start
+
+```bash
+# the simplest possible invocation
+```
+
+## Workflow
+
+1. Step one — what to do.
+2. Step two — what to verify.
+3. Step three — when to stop.
+
+## Common Mistakes
+
+- Pitfall #1 and the fix.
+- Pitfall #2 and the fix.
+
+## References
+
+- `references/checklist.md` when a manual checklist is needed.
+"""
+
+SKILL_INIT_AGENTS_YAML = """\
+interface:
+  display_name: {title}
+  short_description: {short_description}
+  default_prompt: {default_prompt}
+"""
+
+
+def run_init(target: Path, *, force: bool = False) -> str:
+    """Scaffold a new skill folder."""
+    target = target.resolve()
+    if target.exists() and any(target.iterdir()) and not force:
+        return f"✗ {target} already exists and is not empty. Pass --force to overwrite."
+    target.mkdir(parents=True, exist_ok=True)
+    name = target.name
+    title = " ".join(part.capitalize() for part in name.replace("_", "-").split("-"))
+
+    skill_md = target / "SKILL.md"
+    skill_md.write_text(SKILL_INIT_TEMPLATE.format(name=name, title=title), encoding="utf-8")
+
+    agents_dir = target / "agents"
+    agents_dir.mkdir(exist_ok=True)
+    (agents_dir / "openai.yaml").write_text(
+        SKILL_INIT_AGENTS_YAML.format(
+            title=title,
+            short_description=f"What {title} does in one short line.",
+            default_prompt=f"Help me use {title}.",
+        ),
+        encoding="utf-8",
+    )
+
+    (target / "references").mkdir(exist_ok=True)
+    (target / "scripts").mkdir(exist_ok=True)
+
+    return "\n".join(
+        [
+            f"✓ Scaffolded skill at {target}",
+            f"  - {skill_md.relative_to(target.parent)}",
+            f"  - {(agents_dir / 'openai.yaml').relative_to(target.parent)}",
+            "  - references/  (add .md files here)",
+            "  - scripts/     (add executable helpers here)",
+            "",
+            f"Next: edit {skill_md.name} (replace the description placeholder),",
+            f"then run `csa {target}` to validate.",
+        ]
+    )
 
 
 def should_fail(findings: list[Finding], strict: bool) -> bool:
@@ -589,24 +1257,36 @@ def should_fail(findings: list[Finding], strict: bool) -> bool:
     return any(item.severity in failing for item in findings)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Audit a Codex skill folder.")
-    parser.add_argument("skill_path", nargs="?", type=Path, help="Path to a skill folder containing SKILL.md")
-    parser.add_argument("--format", choices=("markdown", "json", "sarif"), default="markdown")
+SUBCOMMANDS = {"audit", "explain", "doctor", "init", "rules", "fix"}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="skill-auditor",
+        description="Audit Codex / Claude-style skill folders for trigger quality, structure, and metadata hygiene.",
+    )
+    parser.add_argument("skill_path", nargs="?", type=Path, help="Path to a skill folder containing SKILL.md, or a collection root.")
+    parser.add_argument("--format", choices=("markdown", "json", "sarif", "ansi"), default=None,
+                        help="Output format. Default: ansi when stdout is a tty, markdown otherwise.")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero for needs-work findings as well as critical findings.")
     parser.add_argument("--ignore", action="append", default=[], metavar="RULE_ID", help="Ignore a rule or finding id. Can be passed more than once.")
     parser.add_argument("--config", type=Path, help="Path to a .skill-auditor.toml config file.")
     parser.add_argument("--collection", action="store_true", help="Treat skill_path as a directory containing multiple skill folders and check trigger conflicts.")
+    parser.add_argument("--fix", action="store_true", help="Apply safe automatic fixes (mutates files). See `csa rules --tag=fixable`.")
+    parser.add_argument("--fix-dry-run", action="store_true", help="Preview fixes without writing.")
+    parser.add_argument("--color", dest="color", action="store_true", default=None, help="Force colored ANSI output.")
+    parser.add_argument("--no-color", dest="color", action="store_false", help="Disable colored output (honors NO_COLOR env var by default).")
     parser.add_argument("--version", action="version", version=f"skill-auditor {__version__}")
     parser.add_argument("--explain", metavar="RULE_ID", help="Explain a rule id with bad and good examples, then exit.")
-    args = parser.parse_args()
+    parser.add_argument("--list-rules", action="store_true", help="List every known rule id and exit.")
+    parser.add_argument("--tag", metavar="TAG", help="Filter --list-rules by tag (critical, fixable, cso, spec, quality, ...).")
+    return parser
 
-    if args.explain:
-        print(explain_rule(args.explain))
-        return 0 if args.explain in RULE_DOCS else 1
 
+def _run_audit(args: argparse.Namespace) -> int:
     if args.skill_path is None:
-        parser.error("skill_path is required unless --explain is used")
+        print("skill_path is required for audit. Try `csa --help` or `csa doctor`.", file=sys.stderr)
+        return 2
 
     if yaml is None:
         print("PyYAML is required. Install it with: python -m pip install PyYAML", file=sys.stderr)
@@ -617,13 +1297,92 @@ def main() -> int:
     else:
         findings, config = audit_skill_with_config(args.skill_path, config_path=args.config, ignored_rules=args.ignore, strict=args.strict)
 
-    if args.format == "json":
+    if args.fix or args.fix_dry_run:
+        if args.collection:
+            print("--fix is not supported with --collection (run each skill separately).", file=sys.stderr)
+            return 2
+        results = apply_fixes(args.skill_path, findings, dry_run=args.fix_dry_run)
+        for r in results:
+            verb = "would" if args.fix_dry_run else "did"
+            status = "✓" if r.applied else "·"
+            detail = f" — {r.detail}" if r.detail else ""
+            print(f"{status} {verb} {r.action:>13}  {r.path}{detail}")
+        if not args.fix_dry_run and any(r.applied for r in results):
+            # Re-audit after fixes so the exit code reflects post-fix state.
+            if args.collection:
+                findings, config = audit_collection(args.skill_path, config_path=args.config, ignored_rules=args.ignore, strict=args.strict)
+            else:
+                findings, config = audit_skill_with_config(args.skill_path, config_path=args.config, ignored_rules=args.ignore, strict=args.strict)
+            print()
+
+    fmt = args.format
+    if fmt is None:
+        fmt = "ansi" if color_enabled(args.color) else "markdown"
+
+    if fmt == "json":
         print(json.dumps([asdict(item) for item in findings], indent=2))
-    elif args.format == "sarif":
+    elif fmt == "sarif":
         print(render_sarif(findings))
+    elif fmt == "ansi":
+        print(render_ansi(args.skill_path, findings, color=color_enabled(args.color)))
     else:
         print(render_markdown(args.skill_path, findings))
     return 1 if should_fail(findings, config.strict) else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    # On Windows + cp936 the default stdout cannot encode ✓ ✗ ↳ → reconfigure to utf-8.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:  # pragma: no cover
+                pass
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Subcommand dispatch: `csa <command> ...`. Bare `csa <path>` still works.
+    if raw_argv and raw_argv[0] in SUBCOMMANDS:
+        cmd = raw_argv[0]
+        rest = raw_argv[1:]
+        if cmd == "doctor":
+            print(run_doctor())
+            return 0
+        if cmd == "rules":
+            sub = argparse.ArgumentParser(prog="csa rules")
+            sub.add_argument("--tag", help="Filter rules by tag.")
+            ns = sub.parse_args(rest)
+            print(list_rules(ns.tag))
+            return 0
+        if cmd == "explain":
+            if not rest:
+                print("Usage: csa explain <rule-id>", file=sys.stderr)
+                return 2
+            print(explain_rule(rest[0]))
+            return 0 if rest[0] in RULE_DOCS else 1
+        if cmd == "init":
+            sub = argparse.ArgumentParser(prog="csa init")
+            sub.add_argument("target", type=Path)
+            sub.add_argument("--force", action="store_true")
+            ns = sub.parse_args(rest)
+            print(run_init(ns.target, force=ns.force))
+            return 0
+        if cmd == "fix":
+            raw_argv = ["audit", *rest, "--fix"]  # fall through to audit with --fix
+            raw_argv = raw_argv[1:]
+        if cmd == "audit":
+            raw_argv = rest
+
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+
+    if args.list_rules:
+        print(list_rules(args.tag))
+        return 0
+    if args.explain:
+        print(explain_rule(args.explain))
+        return 0 if args.explain in RULE_DOCS else 1
+
+    return _run_audit(args)
 
 
 if __name__ == "__main__":

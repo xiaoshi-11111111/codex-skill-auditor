@@ -4,14 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-skill-auditor"
-version = "0.2.0"
-description = "Audit Codex and Claude-style skill folders before publishing."
+version = "0.3.0"
+description = "Audit Codex and Claude-style skill folders for trigger quality, structure, and metadata hygiene."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "xiaoshi-11111111" }]
 dependencies = ["PyYAML>=6.0"]
-keywords = ["codex", "skills", "claude", "lint", "audit"]
+keywords = ["codex", "skills", "claude", "lint", "audit", "cso", "agentskills"]
+
+[project.optional-dependencies]
+dev = ["ruff>=0.6", "mypy>=1.10"]
 
 [project.urls]
 Homepage = "https://github.com/xiaoshi-11111111/codex-skill-auditor"
@@ -28,3 +31,14 @@ py-modules = ["audit_skill"]
 [tool.setuptools.packages.find]
 where = ["skills/codex-skill-auditor/scripts"]
 include = ["skill_auditor*"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501", "E731"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]
